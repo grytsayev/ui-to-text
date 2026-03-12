@@ -221,6 +221,7 @@ Tool name: **`uitxt`**
 uitxt start [url]              # start daemon + browser, optionally navigate
 uitxt stop                     # kill daemon + browser
 uitxt status                   # is daemon running? which sessions/tabs?
+uitxt save-auth <path>         # export cookies + localStorage to Playwright storage-state JSON
 ```
 
 ### Navigation
@@ -237,7 +238,11 @@ uitxt forward                  # browser forward
 uitxt snap                     # default (--standard)
 uitxt snap --minimal           # flat interactive elements only
 uitxt snap --detailed          # full tree + visual props
-uitxt inspect <ref>            # deep dive on single element
+uitxt snap --full-page         # capture entire scrollable document (not just viewport)
+uitxt snap --limit=N           # cap output at N elements
+uitxt snap --region=<ref>      # scope to subtree rooted at ref
+uitxt snap --show-hidden       # include invisible elements
+uitxt inspect <ref>            # deep dive on single element (all computed styles)
 ```
 
 ### Actions
@@ -334,7 +339,7 @@ ERROR [6]: Figma MCP not found. See https://github.com/anthropics/uitxt#figma-se
 
 **What we don't build:** No Figma API client, no authentication handling, no node traversal logic.
 
-**Prerequisite:** User has Figma MCP configured. `uitxt` checks for it on `figma` commands and gives a clear error if not found.
+**Prerequisite:** User has Figma MCP configured and running (spawned via MCP stdio protocol). `uitxt` discovers the MCP server by reading the user's MCP config (e.g., `~/.config/claude/claude_desktop_config.json` or equivalent). If not found, returns exit code 6 with setup instructions.
 
 **Input formats — flexible URL parsing:**
 
@@ -367,7 +372,7 @@ frame "Login Card" [f1] box:0,0,400x500 bg:#FFFFFF radius:12px shadow:0,4,12/#00
     text "Sign In" [f11] box:0,0,336x20 color:#FFFFFF font:16px/600 align:center
 ```
 
-Figma refs use `f` prefix (vs `s` for snapshot, `e` for encode) so the LLM can identify the source when comparing across formats.
+Figma refs use `f` prefix (vs `s` for snapshot, `e` for encode) so the LLM can identify the source when comparing across formats. Figma and encode refs are **read-only** — they cannot be used with action commands (`click`, `type`, etc.). Attempting `uitxt click f1` returns exit code 3 with: `ERROR [3]: Ref f1 is not actionable — only snapshot refs (s*) can be used with actions.`
 
 ## CV Pipeline for Image Encoding
 
