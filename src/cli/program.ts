@@ -6,6 +6,8 @@ import { registerActionCommands } from './commands/actions.js';
 import { registerTabCommands } from './commands/tabs.js';
 import { registerViewportCommands } from './commands/viewport.js';
 import { registerModelsCommands } from './commands/models.js';
+import { registerFigmaCommands } from './commands/figma.js';
+import { registerEncodeCommands } from './commands/encode.js';
 import { UitxtError, formatError } from '../shared/errors.js';
 
 export const program = new Command();
@@ -22,6 +24,8 @@ registerActionCommands(program);
 registerTabCommands(program);
 registerViewportCommands(program);
 registerModelsCommands(program);
+registerFigmaCommands(program);
+registerEncodeCommands(program);
 
 process.on('uncaughtException', (err) => {
   if (err instanceof UitxtError) {
