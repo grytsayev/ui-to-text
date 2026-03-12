@@ -17,12 +17,13 @@ export function registerSessionCommands(program: Command): void {
       }
 
       const port = await launchDaemon(parseInt(opts.port, 10));
-      await daemonRequest('POST', '/session/start', {
+      const result = await daemonRequest<{ status: string; warning?: string }>('POST', '/session/start', {
         url,
         userDataDir: opts.userDataDir,
         storageState: opts.storageState,
       });
       console.log(`Daemon started on port ${port}`);
+      if (result.warning) console.log(`Warning: ${result.warning}`);
     });
 
   program

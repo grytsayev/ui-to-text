@@ -77,7 +77,11 @@ server.post<{ Body: { url?: string; userDataDir?: string; storageState?: string 
         storageState: req.body.storageState,
       });
       if (req.body.url) {
-        await session.getActivePage().goto(req.body.url);
+        try {
+          await session.getActivePage().goto(req.body.url);
+        } catch (err: any) {
+          return { status: 'started', warning: `Navigation failed: ${err.message}` };
+        }
       }
       return { status: 'started' };
     });
