@@ -1,0 +1,25 @@
+{
+  "name": "uitxt",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "uitxt": "./bin/uitxt.ts"
+  },
+  "scripts": {
+    "dev": "tsx bin/uitxt.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "daemon": "tsx src/daemon/server.ts"
+  },
+  "dependencies": {
+    "commander": "^13.0.0",
+    "fastify": "^5.0.0",
+    "playwright": "^1.50.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0",
+    "@types/node": "^22.0.0"
+  }
+}
