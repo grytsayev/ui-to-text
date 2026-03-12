@@ -4,6 +4,7 @@ import { loadConfig, resolveHomePath } from '../shared/config.js';
 import { DAEMON_INFO_PATH } from '../shared/constants.js';
 import { writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { takeSnapshot } from '../snapshot/pipeline.js';
 
 const config = loadConfig();
 const server = Fastify();
@@ -307,6 +308,36 @@ server.post<{ Body: { url?: string } }>('/tabs/new', async (req) => {
   return enqueue(async () => {
     const tabId = await session.newTab(req.body.url);
     return { status: 'ok', tabId };
+  });
+});
+
+// --- Snapshot ---
+
+server.post<{ Body: { level: string; fullPage: boolean; limit: number; region: string | null; showHidden: boolean } }>('/snap', async (req) => {
+  return enqueue(async () => {
+    const cdp = await session.getCDPSession();
+    const output = await takeSnapshot(cdp, session.refMap, {
+      level: req.body.level as any,
+      fullPage: req.body.fullPage,
+      limit: req.body.limit,
+      region: req.body.region,
+      showHidden: req.body.showHidden,
+    });
+    return { output };
+  });
+});
+
+server.post<{ Body: { ref: string } }>('/inspect', async (req) => {
+  return enqueue(async () => {
+    const cdp = await session.getCDPSession();
+    const output = await takeSnapshot(cdp, session.refMap, {
+      level: 'detailed',
+      fullPage: false,
+      limit: 0,
+      region: null,
+      showHidden: false,
+    });
+    return { output };
   });
 });
 
