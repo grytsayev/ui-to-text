@@ -24,8 +24,14 @@ export function mergeTrees(
 
   const result: UINode[] = [];
   for (const ax of rootAXNodes) {
-    const node = buildMergedNode(ax, axById, domByBackendId, options);
-    if (node) result.push(node);
+    const nodeResult = buildMergedNode(ax, axById, domByBackendId, options);
+    if (nodeResult) {
+      if (Array.isArray(nodeResult)) {
+        result.push(...nodeResult);
+      } else {
+        result.push(nodeResult);
+      }
+    }
   }
 
   return result;
@@ -43,9 +49,7 @@ function buildMergedNode(
   axById: Map<string, AXNodeData>,
   domByBackendId: Map<number, DOMNode>,
   options: MergeOptions,
-): UINode | null {
-  if (ax.ignored && !options.showHidden) return null;
-
+): UINode | UINode[] | null {
   const dom =
     ax.backendDOMNodeId !== undefined
       ? domByBackendId.get(ax.backendDOMNodeId)
@@ -57,8 +61,19 @@ function buildMergedNode(
   for (const childId of ax.childIds) {
     const childAx = axById.get(childId);
     if (!childAx) continue;
-    const childNode = buildMergedNode(childAx, axById, domByBackendId, options);
-    if (childNode) children.push(childNode);
+    const childResult = buildMergedNode(childAx, axById, domByBackendId, options);
+    if (childResult) {
+      if (Array.isArray(childResult)) {
+        children.push(...childResult);
+      } else {
+        children.push(childResult);
+      }
+    }
+  }
+
+  // Ignored nodes promote their children to the parent
+  if (ax.ignored && !options.showHidden) {
+    return children.length > 0 ? children : null;
   }
 
   const backendNodeId = ax.backendDOMNodeId ?? dom?.backendNodeId ?? 0;
