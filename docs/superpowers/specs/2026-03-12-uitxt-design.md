@@ -50,16 +50,55 @@ LLM-powered UI inspection: give an LLM a precise text representation of a page s
 ### Hybrid approach: Playwright for actions, raw CDP for snapshots
 
 - **Action Layer (Playwright):** Handles all browser interactions — click, type, hover, navigate, tab management. These are solved problems; Playwright handles edge cases like iframes, shadow DOM, and timing.
-- **Snapshot Engine (raw CDP):** Bypasses Playwright and talks directly to Chrome DevTools Protocol via `chrome-remote-interface`. Uses `DOMSnapshot.captureSnapshot` for layout positions + computed styles and `Accessibility.getFullAXTree` for semantic roles. This is the performance-critical path and the core differentiator.
+- **Snapshot Engine (CDP via Playwright's CDPSession):** Uses `page.context().newCDPSession(page)` to get a CDP session from Playwright itself — avoids dual-connection conflicts that arise from opening a separate `chrome-remote-interface` connection. Calls `DOMSnapshot.captureSnapshot` for layout positions + computed styles and `Accessibility.getFullAXTree` for semantic roles. This is the performance-critical path and the core differentiator.
 - **Daemon (Fastify):** HTTP server on localhost managing browser sessions, tab state, and element reference maps. CLI commands are thin HTTP calls.
 
 ### Why this split
 
-Playwright saves weeks of work on interaction reliability but adds overhead for data extraction. The snapshot engine — where speed matters most — goes straight to CDP for maximum performance and control over what data flows.
+Playwright saves weeks of work on interaction reliability but adds overhead for data extraction. The snapshot engine — where speed matters most — uses raw CDP calls for maximum performance and control over what data flows. Using Playwright's own `CDPSession` API (rather than a separate CDP library) avoids session conflicts while still giving direct protocol access.
+
+### Iframe and shadow DOM handling
+
+`DOMSnapshot.captureSnapshot` captures the main document and same-origin iframes automatically (each iframe appears as a separate document in the response). Cross-origin iframes are captured as opaque placeholder nodes with their URL. Shadow DOM is captured via `includeShadowRoots: true` in the CDP call. The merge step flattens iframe documents into the parent tree with their positions offset by the iframe's bounding box.
+
+## Session Lifecycle
+
+### Daemon discovery
+
+The daemon writes its PID and port to `~/.uitxt/daemon.json` on startup:
+
+```json
+{ "pid": 12345, "port": 7600, "startedAt": "2026-03-12T10:00:00Z" }
+```
+
+The CLI reads this file to find the daemon. If the file exists but the process is dead, the CLI cleans up and reports "no daemon running."
+
+### Startup
+
+`uitxt start` launches the daemon as a detached background process, waits for the daemon to write `daemon.json` (max 5s), then returns. If a daemon is already running, it reports the existing session instead of starting a new one. The optional `[url]` argument navigates the first tab after launch.
+
+### Shutdown
+
+`uitxt stop` sends a shutdown request to the daemon, which closes all browser contexts and exits. The daemon also auto-exits after 30 minutes of idle (no CLI commands received). The idle timeout is configurable.
+
+### Concurrency
+
+The daemon is **single-client** — it processes one command at a time via a request queue. If a second CLI call arrives while one is in progress, it waits. This avoids race conditions between actions and snapshots. Multi-client support is deferred.
+
+### Authentication for target sites
+
+The browser launched by Playwright is a fresh Chromium instance by default. For sites requiring authentication:
+
+- `uitxt start --user-data-dir=<path>` — reuse an existing Chrome profile with saved cookies/sessions
+- `uitxt start --storage-state=<path>` — load Playwright storage state (cookies + localStorage) from a JSON file saved via `uitxt save-auth <path>`
 
 ## Snapshot Engine
 
 Three verbosity levels, all using the same CDP capture underneath but filtering and formatting differently.
+
+### Viewport and scroll behavior
+
+Snapshots capture **only the visible viewport** by default. Use `--full-page` to capture the entire scrollable document. For large pages, use `--limit=N` to cap output at N elements, or `--region=<ref>` to scope the snapshot to a subtree rooted at the referenced element.
 
 ### `--minimal` (navigation mode)
 
@@ -127,9 +166,24 @@ link "Home" [s1]
   children: text "Home"
 ```
 
-### Computed style whitelist (~25 properties)
+### Computed style whitelist (fixed, ~25 properties)
 
 `color`, `background-color`, `font-size`, `font-weight`, `font-family`, `line-height`, `padding`, `margin`, `border`, `border-radius`, `display`, `flex-direction`, `gap`, `align-items`, `justify-content`, `position`, `width`, `height`, `opacity`, `overflow`, `box-shadow`, `text-align`, `text-decoration`, `z-index`, `visibility`
+
+This whitelist is fixed in the codebase, not user-configurable. It covers the properties that matter for visual comparison. Additional properties can be seen via `inspect <ref>` which returns all computed styles for a single element.
+
+### Snapshot merge algorithm
+
+The snapshot engine merges two data sources into one tree:
+
+1. **Capture** both `DOMSnapshot.captureSnapshot` (layout + styles) and `Accessibility.getFullAXTree` (roles + names) via CDP
+2. **Build DOM tree** from DOMSnapshot's flattened arrays — reconstruct parent/child relationships, attach bounding boxes and computed styles to each node
+3. **Match AX nodes to DOM nodes** using the `backendDOMNodeId` field present in both AX tree nodes and DOM snapshot nodes — this is the canonical join key
+4. **Merge** by walking the AX tree as the primary structure (since it represents the semantic hierarchy) and attaching layout/style data from the matched DOM nodes
+5. **Prune** invisible nodes (zero-size bounding box, `visibility: hidden`, `display: none`) unless `--show-hidden` is passed
+6. **Assign refs** according to priority rules
+
+When a DOM node has no AX tree match (purely decorative), it appears in `--detailed` mode only with its DOM tag as the role. When an AX node has no DOM match (virtual/generated), it appears with role and name but no visual properties.
 
 ## Element Reference System
 
@@ -197,8 +251,8 @@ uitxt check <ref>              # check checkbox/radio
 uitxt uncheck <ref>            # uncheck checkbox
 uitxt hover <ref>              # hover element
 uitxt press <key>              # keyboard: Enter, Escape, Tab, etc.
-uitxt scroll [ref|up|down]     # scroll viewport or element into view
-uitxt wait <ref>               # wait for element to appear
+uitxt scroll [ref|up|down]     # scroll viewport (one viewport height) or element into view
+uitxt wait <ref>               # wait for element to appear (default 5s timeout, --timeout=N to override)
 uitxt resize <width>x<height>  # change viewport
 ```
 
@@ -226,15 +280,43 @@ uitxt encode <image-path> [--detailed] [--minimal]   # image to text format (CV 
 ### Short aliases
 
 ```bash
-uitxt s          # snap (standard)
-uitxt s -m       # snap --minimal
-uitxt s -d       # snap --detailed
-uitxt c <ref>    # click
-uitxt t <ref>    # type
-uitxt i <ref>    # inspect
+uitxt s            # snap (standard)
+uitxt s -m         # snap --minimal
+uitxt s -d         # snap --detailed
+uitxt c <ref>      # click
+uitxt ty <ref>     # type (not `t` to avoid confusion with `tab`)
+uitxt i <ref>      # inspect
+uitxt w <ref>      # wait
+uitxt sc [path]    # screenshot
 ```
 
 All commands output to stdout. Errors go to stderr.
+
+### Error handling
+
+All errors are written to stderr in a consistent format:
+
+```
+ERROR [<code>]: <message>
+```
+
+Exit codes:
+| Code | Meaning |
+|------|---------|
+| 0 | Success |
+| 1 | General error (invalid args, unknown command) |
+| 2 | Daemon not running (run `uitxt start` first) |
+| 3 | Stale ref (element no longer exists — take a new snapshot) |
+| 4 | Navigation failed (timeout, network error) |
+| 5 | Element not found (wait timeout, selector miss) |
+| 6 | External dependency missing (Figma MCP not configured, models not downloaded) |
+
+Examples:
+```
+ERROR [3]: Ref s4 is stale — snapshot has changed. Run `uitxt snap` to get fresh refs.
+ERROR [2]: Daemon not running. Run `uitxt start` to launch a browser session.
+ERROR [6]: Figma MCP not found. See https://github.com/anthropics/uitxt#figma-setup
+```
 
 ## Figma Integration
 
@@ -269,21 +351,23 @@ uitxt figma "https://www.figma.com/design/AbC123/MyFile"
 
 **Coordinate normalization:** Figma uses absolute canvas coordinates. We rebase to the selected frame's origin so coordinates start at 0,0 — same as page snapshots. This makes the two outputs directly comparable.
 
-**Example output:**
+**Example output (with refs for element addressing):**
 
 ```
-frame "Login Card" box:0,0,400x500 bg:#FFFFFF radius:12px shadow:0,4,12/#0000001A
-  text "Welcome back" box:32,32,336x36 color:#111827 font:24px/700 family:Inter
-  container box:32,92,336x160 direction:column gap:16px
-    container "Email field" box:0,0,336x68 direction:column gap:4px
-      text "Email" box:0,0,336x20 color:#374151 font:14px/500
-      rect box:0,24,336x44 border:1px/#D1D5DB radius:8px bg:#FFFFFF
-    container "Password field" box:0,84,336x68 direction:column gap:4px
-      text "Password" box:0,0,336x20 color:#374151 font:14px/500
-      rect box:0,24,336x44 border:1px/#D1D5DB radius:8px bg:#FFFFFF
-  button "Sign In" box:32,276,336x44 bg:#2563EB radius:8px
-    text "Sign In" box:0,0,336x20 color:#FFFFFF font:16px/600 align:center
+frame "Login Card" [f1] box:0,0,400x500 bg:#FFFFFF radius:12px shadow:0,4,12/#0000001A
+  text "Welcome back" [f2] box:32,32,336x36 color:#111827 font:24px/700 family:Inter
+  container [f3] box:32,92,336x160 direction:column gap:16px
+    container "Email field" [f4] box:0,0,336x68 direction:column gap:4px
+      text "Email" [f5] box:0,0,336x20 color:#374151 font:14px/500
+      rect [f6] box:0,24,336x44 border:1px/#D1D5DB radius:8px bg:#FFFFFF
+    container "Password field" [f7] box:0,84,336x68 direction:column gap:4px
+      text "Password" [f8] box:0,0,336x20 color:#374151 font:14px/500
+      rect [f9] box:0,24,336x44 border:1px/#D1D5DB radius:8px bg:#FFFFFF
+  button "Sign In" [f10] box:32,276,336x44 bg:#2563EB radius:8px
+    text "Sign In" [f11] box:0,0,336x20 color:#FFFFFF font:16px/600 align:center
 ```
+
+Figma refs use `f` prefix (vs `s` for snapshot, `e` for encode) so the LLM can identify the source when comparing across formats.
 
 ## CV Pipeline for Image Encoding
 
@@ -305,23 +389,25 @@ uitxt encode screenshot.png --minimal          # interactive elements only
 └──────────┘     └─────────────────┘     └───────────┘     └──────────┘
 ```
 
-**Step 1 — Element detection:** OmniParser (YOLOv8 + Florence-2) detects UI elements, returns bounding boxes + element type classification (button, input, text, image, icon, nav, heading).
+**Step 1 — Element detection (YOLOv8):** Detects UI element bounding boxes and classifies types (button, input, text, image, icon, nav, heading).
 
-**Step 2 — Property extraction per detected element:**
+**Step 2 — Element description (Florence-2):** For each detected element, Florence-2 provides a richer description — confirming type, identifying icons, and generating captions for complex elements.
+
+**Step 3 — Property extraction per detected element:**
+- Text: OCR via tesseract.js (Florence-2 provides captions but tesseract.js is more accurate for exact text extraction — they serve different purposes)
 - Colors: sample dominant color within each bounding box (background), text color via contrast analysis
-- Text: OCR via tesseract.js to extract text content
 - Font size: estimate from text bounding box height + character count
 - Spacing/gaps: compute from distances between adjacent element boxes
-- Border radius: edge detection on element corners (heuristic)
+- Border radius: edge detection on element corners (heuristic — highly approximate, marked with `~`)
 
-**Step 3 — Format to our text representation:**
+**Step 4 — Format to our text representation:**
 
 ```
-container box:0,0,400x500 bg:#FFFFFF
-  text "Welcome back" box:32,32,336x36 color:#111827 font:~24px
-  input "Email" box:32,100,336x44 border:~1px/#D1D5DB radius:~8px
-  input "Password" box:32,168,336x44 border:~1px/#D1D5DB radius:~8px
-  button "Sign In" box:32,236,336x44 bg:#2563EB color:#FFFFFF font:~16px
+container [e1] box:0,0,400x500 bg:#FFFFFF
+  text "Welcome back" [e2] box:32,32,336x36 color:#111827 font:~24px
+  input "Email" [e3] box:32,100,336x44 border:~1px/#D1D5DB radius:~8px
+  input "Password" [e4] box:32,168,336x44 border:~1px/#D1D5DB radius:~8px
+  button "Sign In" [e5] box:32,236,336x44 bg:#2563EB color:#FFFFFF font:~16px
 ```
 
 The `~` prefix on estimated values signals to the LLM that these are approximate, not pixel-exact. Important for tolerance when comparing against DOM or Figma captures.
@@ -338,8 +424,12 @@ Models (~500MB) download on first use and cache at `~/.uitxt/models/`.
 
 ### Performance
 
-- GPU available: ~0.6s per image
-- CPU only: ~3s per image
+Estimates based on OmniParser benchmarks — to be validated with real benchmarks before committing to SLA:
+
+- GPU available: ~1-2s per image (YOLOv8 + Florence-2 + OCR + color sampling)
+- CPU only: ~5-15s per image (Florence-2 is ~0.7B params, CPU inference is slow)
+
+If CPU performance is unacceptable, Florence-2 can be replaced with a lighter captioning model or skipped entirely (use YOLOv8 for detection + tesseract.js for OCR only, losing element-type classification accuracy).
 
 ## Project Structure
 
@@ -401,7 +491,7 @@ uitxt/
 | `playwright` | Browser launch + actions |
 | `fastify` | Daemon HTTP server |
 | `commander` | CLI argument parsing |
-| `chrome-remote-interface` | Direct CDP for snapshot engine |
+| ~~`chrome-remote-interface`~~ | ~~Direct CDP~~ — replaced by Playwright's built-in `CDPSession` API |
 | `onnxruntime-node` | Run OmniParser YOLOv8 + Florence-2 locally |
 | `sharp` | Image preprocessing for CV pipeline |
 | `tesseract.js` | OCR (lightweight, no native deps) |
@@ -421,16 +511,32 @@ uitxt/
 {
   "port": 7600,
   "defaultFormat": "standard",
-  "computedStyles": [
-    "color", "background-color", "font-size", "font-weight", "font-family",
-    "line-height", "padding", "margin", "border", "border-radius", "display",
-    "flex-direction", "gap", "align-items", "justify-content", "position",
-    "width", "height", "opacity", "overflow", "box-shadow", "text-align",
-    "text-decoration", "z-index", "visibility"
-  ],
+  "idleTimeoutMinutes": 30,
   "modelsPath": "~/.uitxt/models"
 }
 ```
+
+## Output Format Specification
+
+### Box notation
+
+`box:x,y,widthxheight` — all values are integers in CSS pixels, relative to the viewport origin (0,0 = top-left of viewport). Example: `box:120,340,200x44` means an element at x=120, y=340, with width=200 and height=44.
+
+For `--full-page` snapshots, coordinates are relative to the document origin (top-left of the full scrollable page).
+
+### Indentation
+
+2 spaces per nesting level. Indentation is significant — it encodes parent/child relationships.
+
+### Property syntax
+
+Properties are space-separated `key:value` pairs after the element role and name. Values never contain unescaped spaces. Multi-value properties use commas: `padding:8px,16px,8px,16px`. Color values use hex: `color:#1F2937`. Shorthand `font:size/weight` combines font-size and font-weight.
+
+### Ref prefixes
+
+- `s` — snapshot refs (live DOM elements)
+- `f` — figma refs (design nodes)
+- `e` — encode refs (CV-detected elements)
 
 ## Deferred Features
 
